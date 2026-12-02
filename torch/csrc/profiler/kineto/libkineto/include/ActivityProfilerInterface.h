@@ -13,6 +13,7 @@
 #include <thread>
 #include <vector>
 
+#include "ActivityRecordBatch.h"
 #include "ActivityTraceInterface.h"
 #include "ActivityType.h"
 #include "IActivityProfiler.h"
@@ -72,6 +73,14 @@ class ActivityProfilerInterface {
   // The processing will be done synchronously (using the calling thread.)
   virtual std::unique_ptr<ActivityTraceInterface> stopTrace() {
     return nullptr;
+  }
+
+  // The stopped trace's device records, as batches, and its trace-level data,
+  // as tables. Excludes the CPU events the client transferred in and the GPU
+  // user annotations built from them. Records can be taken once, after the
+  // trace stops and before the next trace is prepared.
+  virtual TraceRecords takeRecords() {
+    return {};
   }
 
   // *** TraceActivity API ***

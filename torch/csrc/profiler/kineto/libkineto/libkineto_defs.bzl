@@ -44,6 +44,10 @@ ACTIVITY_TYPE_SRCS = [
     "src/ActivityType.cpp",
 ]
 
+ACTIVITY_RECORD_BATCH_SRCS = [
+    "src/ActivityRecordBatch.cpp",
+]
+
 CONFIG_LOADER_SRCS = [
     "src/ConfigLoader.cpp",
     "src/DaemonConfigLoader.cpp",
@@ -150,6 +154,7 @@ def get_libkineto_cpu_only_srcs(with_api = True):
     return (
         CONFIG_SRCS
         + ACTIVITY_TYPE_SRCS
+        + ACTIVITY_RECORD_BATCH_SRCS
         + CONFIG_LOADER_SRCS
         + CONFIG_CLIENT_SRCS
         + LOGGER_SRCS
@@ -180,6 +185,7 @@ def get_libkineto_public_headers():
     return [
         "include/AbstractConfig.h",
         "include/ActivityProfilerInterface.h",
+        "include/ActivityRecordBatch.h",
         "include/ActivityTraceInterface.h",
         "include/ActivityType.h",
         "include/Config.h",
@@ -190,6 +196,7 @@ def get_libkineto_public_headers():
         "include/ITraceActivity.h",
         "include/LoggingAPI.h",
         "include/MetadataFieldCatalog.h",
+        "include/RecordBatchBuilder.h",
         "include/TraceSpan.h",
         "include/ThreadUtil.h",
         "include/TypedMetadata.h",

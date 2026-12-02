@@ -31,6 +31,7 @@
 
 #ifdef USE_KINETO
 #include <ApproximateClock.h>
+#include <RecordBatchBuilder.h>
 #include <libkineto.h>
 #include <time_since_epoch.h>
 #include <torch/csrc/profiler/standalone/privateuse1_profiler.h>
@@ -202,9 +203,21 @@ struct KinetoThreadLocalState : public ProfilerStateBase {
 
     if (config_.experimental_config.trace_only) {
       addTraceMetadata(records_and_trace.first, config_, end_time);
+#ifdef USE_KINETO
+      for (const auto& e : records_and_trace.first) {
+        addTraceOnlyCpuRecord(cpuRecordBuilder, e, config_);
+      }
+#endif
     } else {
       materializeOpEvents(records_and_trace.first, end_time);
     }
+#ifdef USE_KINETO
+    cpuRecordBuilder.handleTraceSpan(
+        libkineto::TraceSpan(
+            static_cast<int64_t>(startTime), end_time, "PyTorch Profiler"));
+    cpuRecords = std::make_shared<libkineto::TraceRecords>(
+        std::move(cpuRecordBuilder).finish());
+#endif
 
     return std::move(records_and_trace.second);
   }
@@ -226,23 +239,33 @@ struct KinetoThreadLocalState : public ProfilerStateBase {
 
       // Unfinished events automatically have end time set to trace end time
       if (!e->finished_) {
-        e->visit(c10::overloaded(
-            [trace_end_ns](ExtraFields<EventType::TorchOp>& i) {
-              i.end_time_ns_ = trace_end_ns;
-            },
-            [](auto&) {}));
+        e->visit(
+            c10::overloaded(
+                [trace_end_ns](ExtraFields<EventType::TorchOp>& i) {
+                  i.end_time_ns_ = trace_end_ns;
+                },
+                [](auto&) {}));
       }
 
-      e->visit(c10::overloaded(
-          [this](ExtraFields<EventType::TorchOp>& i) { invokeCallback(i); },
-          [this](ExtraFields<EventType::Backend>& i) { invokeCallback(i); },
-          [](auto&) {}));
+      e->visit(
+          c10::overloaded(
+              [this](ExtraFields<EventType::TorchOp>& i) { invokeCallback(i); },
+              [this](ExtraFields<EventType::Backend>& i) { invokeCallback(i); },
+              [](auto&) {}));
 
       kinetoEvents.emplace_back(e, config_.experimental_config.verbose);
       KinetoEvent& kineto_event = kinetoEvents.back();
       addTensorboardFields(
           e, kineto_event.moduleHierarchy(), kineto_event.stack());
       addGenericMetadata(e, &config_);
+#ifdef USE_KINETO
+      addCpuRecord(
+          cpuRecordBuilder,
+          e,
+          kineto_event.moduleHierarchy(),
+          kineto_event.stack(),
+          config_);
+#endif
 
       // It is not safe to use the activity after post processing.
       e->kineto_activity_ = nullptr;
@@ -254,6 +277,10 @@ struct KinetoThreadLocalState : public ProfilerStateBase {
   torch::profiler::impl::RecordQueue recordQueue;
   std::vector<KinetoEvent> kinetoEvents;
   std::vector<experimental_event_t> eventTree;
+#ifdef USE_KINETO
+  libkineto::RecordBatchBuilder cpuRecordBuilder;
+#endif
+  std::shared_ptr<const libkineto::TraceRecords> cpuRecords;
   // Optional, if event post-processing is enabled.
   post_process_t eventPostProcessCb;
 };
@@ -955,7 +982,8 @@ std::unique_ptr<ProfilerResult> disableProfiler() {
         kineto_state_ptr->startTime,
         std::move(kineto_state_ptr->kinetoEvents),
         std::move(trace),
-        std::move(kineto_state_ptr->eventTree));
+        std::move(kineto_state_ptr->eventTree),
+        std::move(kineto_state_ptr->cpuRecords));
   }
 
   return result;
@@ -1039,13 +1067,14 @@ int64_t KinetoEvent::pythonModuleId() const {
   int64_t out{-1};
   // Returns the module id for PyCall events (python function calls to
   // nn.Module)
-  result_->visit(c10::overloaded(
-      [&](const ExtraFields<EventType::PyCall>& py_call) {
-        if (py_call.module_.has_value()) {
-          out = static_cast<int64_t>(py_call.module_->id_);
-        }
-      },
-      [](const auto&) {}));
+  result_->visit(
+      c10::overloaded(
+          [&](const ExtraFields<EventType::PyCall>& py_call) {
+            if (py_call.module_.has_value()) {
+              out = static_cast<int64_t>(py_call.module_->id_);
+            }
+          },
+          [](const auto&) {}));
   return out;
 }
 
@@ -1131,23 +1160,29 @@ uint64_t KinetoEvent::durationNs() const {
 }
 
 int64_t KinetoEvent::debugHandle() const {
-  return result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::TorchOp>& i) { return i.debug_handle_; },
-      [](const ExtraFields<EventType::Backend>& i) { return i.debug_handle_; },
-      [](const auto&) -> int64_t { return -1; }));
+  return result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::TorchOp>& i) {
+            return i.debug_handle_;
+          },
+          [](const ExtraFields<EventType::Backend>& i) {
+            return i.debug_handle_;
+          },
+          [](const auto&) -> int64_t { return -1; }));
 }
 
 int KinetoEvent::deviceIndex() const {
-  return result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::Allocation>& i) {
-        return static_cast<int>(i.device_index_);
-      },
-      [](const ExtraFields<EventType::OutOfMemory>& i) {
-        return static_cast<int>(i.device_index_);
-      },
-      [&](const auto&) {
-        return static_cast<int>(result_->kineto_info_.device);
-      }));
+  return result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::Allocation>& i) {
+            return static_cast<int>(i.device_index_);
+          },
+          [](const ExtraFields<EventType::OutOfMemory>& i) {
+            return static_cast<int>(i.device_index_);
+          },
+          [&](const auto&) {
+            return static_cast<int>(result_->kineto_info_.device);
+          }));
 }
 
 bool KinetoEvent::hasStack() const {
@@ -1181,29 +1216,31 @@ int64_t KinetoEvent::privateuse1ElapsedUs() const {
 }
 
 void KinetoEvent::getPerfEventCounters(std::vector<uint64_t>& in) const {
-  result_->visit(c10::overloaded(
-      [&in](const ExtraFields<EventType::TorchOp>& e) -> void {
-        const size_t n = e.perf_event_counters_->size();
-        // should be rare
-        if (in.size() < n) {
-          in.resize(n, 0);
-        }
-        for (const auto i : c10::irange(n)) {
-          in[i] = (*e.perf_event_counters_)[i];
-        }
-      },
-      [](const auto&) -> void { return; }));
+  result_->visit(
+      c10::overloaded(
+          [&in](const ExtraFields<EventType::TorchOp>& e) -> void {
+            const size_t n = e.perf_event_counters_->size();
+            // should be rare
+            if (in.size() < n) {
+              in.resize(n, 0);
+            }
+            for (const auto i : c10::irange(n)) {
+              in[i] = (*e.perf_event_counters_)[i];
+            }
+          },
+          [](const auto&) -> void { return; }));
 }
 
 std::string KinetoEvent::metadataJson() const {
-  return result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::TorchOp>& op) -> std::string {
-        return op.metadata_json_;
-      },
-      [](const ExtraFields<EventType::Kineto>& op) -> std::string {
-        return op.metadata_json_;
-      },
-      [](const auto&) -> std::string { return std::string(""); }));
+  return result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::TorchOp>& op) -> std::string {
+            return op.metadata_json_;
+          },
+          [](const ExtraFields<EventType::Kineto>& op) -> std::string {
+            return op.metadata_json_;
+          },
+          [](const auto&) -> std::string { return std::string(""); }));
 }
 
 int64_t KinetoEvent::externalId() const {
@@ -1229,14 +1266,15 @@ int64_t KinetoEvent::externalId() const {
       type != libkineto::ActivityType::XPU_DRIVER &&
       type != libkineto::ActivityType::PRIVATEUSE1_RUNTIME &&
       type != libkineto::ActivityType::PRIVATEUSE1_DRIVER) {
-    return static_cast<int64_t>(result_->visit(c10::overloaded(
-        [](const ExtraFields<EventType::TorchOp>& e) -> uint64_t {
-          return e.correlation_id_;
-        },
-        [](const ExtraFields<EventType::Kineto>& e) -> uint64_t {
-          return e.correlation_id_;
-        },
-        [](const auto&) -> uint64_t { return 0; })));
+    return static_cast<int64_t>(result_->visit(
+        c10::overloaded(
+            [](const ExtraFields<EventType::TorchOp>& e) -> uint64_t {
+              return e.correlation_id_;
+            },
+            [](const ExtraFields<EventType::Kineto>& e) -> uint64_t {
+              return e.correlation_id_;
+            },
+            [](const auto&) -> uint64_t { return 0; })));
   }
 
   return 0;
@@ -1268,11 +1306,12 @@ FORWARD_FROM_RESULT(deviceResourceId, kineto_info_.resource)
   decltype(std::declval<KinetoEvent>().method_name())                  \
   KinetoEvent::method_name() const {                                   \
     using out_t = decltype(std::declval<KinetoEvent>().method_name()); \
-    return result_->visit(c10::overloaded(                             \
-        [](const ExtraFields<EventType::event_type>& e) -> out_t {     \
-          return expression;                                           \
-        },                                                             \
-        [](const auto&) -> out_t { return default_value; }));          \
+    return result_->visit(                                             \
+        c10::overloaded(                                               \
+            [](const ExtraFields<EventType::event_type>& e) -> out_t { \
+              return expression;                                       \
+            },                                                         \
+            [](const auto&) -> out_t { return default_value; }));      \
   }
 
 #define TYPED_ATTR(event_type, method_name, expression) \
@@ -1286,26 +1325,29 @@ TYPED_ATTR(TorchOp, isAsync, e.is_async_)
 
 extra_meta_t KinetoEvent::extraMeta() const {
   extra_meta_t out;
-  result_->visit(c10::overloaded(
-      [&](const ExtraFields<EventType::TorchOp>& e) {
-        out = torch::profiler::impl::ncclMetaToStringMap(e.collective_meta_);
-      },
-      [&](const ExtraFields<EventType::Kineto>& e) { out = e.extra_meta_; },
-      [](const auto&) {}));
+  result_->visit(
+      c10::overloaded(
+          [&](const ExtraFields<EventType::TorchOp>& e) {
+            out =
+                torch::profiler::impl::ncclMetaToStringMap(e.collective_meta_);
+          },
+          [&](const ExtraFields<EventType::Kineto>& e) { out = e.extra_meta_; },
+          [](const auto&) {}));
   return out;
 }
 
 // Collective metadata is stored on TorchOp results, while native Kineto event
 // metadata is captured from the activity's typed visitor.
 const typed_metadata_t& KinetoEvent::typedMetadata() const {
-  const auto* metadata = result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::TorchOp>& e) {
-        return &e.collective_meta_;
-      },
-      [](const ExtraFields<EventType::Kineto>& e) {
-        return &e.typed_metadata_;
-      },
-      [](const auto&) -> const typed_metadata_t* { return nullptr; }));
+  const auto* metadata = result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::TorchOp>& e) {
+            return &e.collective_meta_;
+          },
+          [](const ExtraFields<EventType::Kineto>& e) {
+            return &e.typed_metadata_;
+          },
+          [](const auto&) -> const typed_metadata_t* { return nullptr; }));
   static const typed_metadata_t empty;
   return metadata ? *metadata : empty;
 }
@@ -1329,26 +1371,29 @@ TYPED_ATTR(Kineto, linkedCorrelationId, [&]() {
 
 // Flow fields exist on both TorchOp and Kineto event types.
 uint32_t KinetoEvent::flowId() const {
-  return result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::TorchOp>& e) { return e.flow.id; },
-      [](const ExtraFields<EventType::Kineto>& e) { return e.flow.id; },
-      [](const auto&) -> uint32_t { return 0; }));
+  return result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::TorchOp>& e) { return e.flow.id; },
+          [](const ExtraFields<EventType::Kineto>& e) { return e.flow.id; },
+          [](const auto&) -> uint32_t { return 0; }));
 }
 uint32_t KinetoEvent::flowType() const {
-  return result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::TorchOp>& e) { return e.flow.type; },
-      [](const ExtraFields<EventType::Kineto>& e) { return e.flow.type; },
-      [](const auto&) -> uint32_t { return 0; }));
+  return result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::TorchOp>& e) { return e.flow.type; },
+          [](const ExtraFields<EventType::Kineto>& e) { return e.flow.type; },
+          [](const auto&) -> uint32_t { return 0; }));
 }
 bool KinetoEvent::flowStart() const {
-  return result_->visit(c10::overloaded(
-      [](const ExtraFields<EventType::TorchOp>& e) {
-        return static_cast<bool>(e.flow.start);
-      },
-      [](const ExtraFields<EventType::Kineto>& e) {
-        return static_cast<bool>(e.flow.start);
-      },
-      [](const auto&) { return false; }));
+  return result_->visit(
+      c10::overloaded(
+          [](const ExtraFields<EventType::TorchOp>& e) {
+            return static_cast<bool>(e.flow.start);
+          },
+          [](const ExtraFields<EventType::Kineto>& e) {
+            return static_cast<bool>(e.flow.start);
+          },
+          [](const auto&) { return false; }));
 }
 
 ProfilerResult::ProfilerResult(
@@ -1356,11 +1401,13 @@ ProfilerResult::ProfilerResult(
     std::vector<KinetoEvent> events,
     std::unique_ptr<torch::profiler::impl::kineto::ActivityTraceWrapper>&&
         trace,
-    std::vector<experimental_event_t>&& event_tree)
+    std::vector<experimental_event_t>&& event_tree,
+    std::shared_ptr<const libkineto::TraceRecords> cpu_records)
     : trace_start_ns_(start_time),
       events_(std::move(events)),
       trace_(std::move(trace)),
-      event_tree_(std::move(event_tree)) {}
+      event_tree_(std::move(event_tree)),
+      cpu_records_(std::move(cpu_records)) {}
 ProfilerResult::ProfilerResult() = default;
 ProfilerResult::~ProfilerResult() = default;
 
@@ -1369,8 +1416,8 @@ void ProfilerResult::save(const std::string& path) {
 }
 
 #ifdef USE_KINETO
-const std::vector<const libkineto::ITraceActivity*>* ProfilerResult::
-    traceActivities() {
+const std::vector<
+    const libkineto::ITraceActivity*>* ProfilerResult::traceActivities() {
   if (trace_) {
     return trace_->get()->activities();
   }

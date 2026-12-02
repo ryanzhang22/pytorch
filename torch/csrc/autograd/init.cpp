@@ -35,6 +35,7 @@
 #include <torch/csrc/profiler/collection.h>
 #include <torch/csrc/profiler/kineto_shim.h>
 #ifdef USE_KINETO
+#include <ActivityRecordBatch.h>
 #include <ActivityType.h>
 #include <ITraceActivity.h>
 #endif
@@ -104,6 +105,62 @@ struct EnablePreDispatch {
   EnablePreDispatch() : guard_(c10::DispatchKey::PreDispatch) {}
   c10::impl::IncludeDispatchKeyGuard guard_;
 };
+
+#ifdef USE_KINETO
+template <typename T>
+py::object toBytesOrNone(const std::vector<T>& values) {
+  if (values.empty()) {
+    return py::none();
+  }
+  return py::bytes(
+      reinterpret_cast<const char*>(values.data()), values.size() * sizeof(T));
+}
+
+// np.frombuffer(column["data"], column["type"]) reads numeric columns.
+// "string" columns hold uint32 codes into column["dictionary"]. List columns
+// have int64 "offsets" into those values; other columns have None.
+py::list columnsToPython(
+    const std::vector<libkineto::RecordBatchColumn>& columns) {
+  py::list result;
+  for (const auto& column : columns) {
+    py::dict dict;
+    dict["name"] = column.name;
+    dict["type"] = libkineto::toString(column.type);
+    dict["data"] = py::bytes(
+        reinterpret_cast<const char*>(column.data.data()), column.data.size());
+    dict["valid"] = toBytesOrNone(column.valid);
+    dict["offsets"] = toBytesOrNone(column.offsets);
+    dict["dictionary"] = column.dictionary;
+    result.append(std::move(dict));
+  }
+  return result;
+}
+
+py::dict recordsToPython(const libkineto::TraceRecords& records) {
+  py::list batches;
+  for (const auto& batch : records.batches) {
+    py::dict dict;
+    dict["type"] = libkineto::toString(batch.type);
+    dict["rows"] = batch.rows;
+    dict["core"] = columnsToPython(batch.core);
+    dict["metadata"] = columnsToPython(batch.metadata);
+    dict["counters"] = columnsToPython(batch.counters);
+    batches.append(std::move(dict));
+  }
+  py::list tables;
+  for (const auto& table : records.tables) {
+    py::dict dict;
+    dict["name"] = table.name;
+    dict["rows"] = table.rows;
+    dict["columns"] = columnsToPython(table.columns);
+    tables.append(std::move(dict));
+  }
+  py::dict result;
+  result["batches"] = std::move(batches);
+  result["tables"] = std::move(tables);
+  return result;
+}
+#endif
 
 } // namespace
 
@@ -418,6 +475,13 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
 #ifdef USE_KINETO
       .def("save", &ProfilerResult::save)
       .def(
+          "cpu_records",
+          [](const ProfilerResult& r) {
+            const auto* records = r.cpuRecords();
+            return recordsToPython(
+                records ? *records : libkineto::TraceRecords{});
+          })
+      .def(
           "trace_activities",
           [](py::object self) {
             auto& r = self.cast<ProfilerResult&>();
@@ -450,6 +514,11 @@ PyObject* THPAutograd_initExtension(PyObject* _unused, PyObject* unused) {
       "_disable_profiler",
       disableProfiler,
       py::call_guard<py::gil_scoped_release>());
+#ifdef USE_KINETO
+  m.def("_take_records", []() {
+    return recordsToPython(torch::profiler::impl::kineto::takeRecords());
+  });
+#endif // USE_KINETO
   m.def(
       "_prepare_profiler",
       [](const ProfilerConfig& config,

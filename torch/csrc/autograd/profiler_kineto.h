@@ -10,7 +10,8 @@
 
 namespace libkineto {
 struct ITraceActivity;
-}
+struct TraceRecords;
+} // namespace libkineto
 
 namespace torch {
 
@@ -111,7 +112,8 @@ struct TORCH_API ProfilerResult {
       std::vector<KinetoEvent> events,
       std::unique_ptr<torch::profiler::impl::kineto::ActivityTraceWrapper>&&
           trace,
-      std::vector<experimental_event_t>&& event_tree);
+      std::vector<experimental_event_t>&& event_tree,
+      std::shared_ptr<const libkineto::TraceRecords> cpu_records);
   ~ProfilerResult();
 
   uint64_t trace_start_ns() const {
@@ -129,6 +131,11 @@ struct TORCH_API ProfilerResult {
   void save(const std::string& path);
 #ifdef USE_KINETO
   const std::vector<const libkineto::ITraceActivity*>* traceActivities();
+
+  // The CPU events, as record batches, or null if none were built.
+  const libkineto::TraceRecords* cpuRecords() const {
+    return cpu_records_.get();
+  }
 #endif
 
  private:
@@ -136,6 +143,7 @@ struct TORCH_API ProfilerResult {
   std::vector<KinetoEvent> events_;
   std::unique_ptr<torch::profiler::impl::kineto::ActivityTraceWrapper> trace_;
   std::vector<experimental_event_t> event_tree_;
+  std::shared_ptr<const libkineto::TraceRecords> cpu_records_;
 };
 
 /*

@@ -100,6 +100,10 @@ std::unique_ptr<ActivityTraceInterface> ActivityProfilerProxy::stopTrace() {
   return controller_->syncStopTrace();
 }
 
+TraceRecords ActivityProfilerProxy::takeRecords() {
+  return controller_->takeRecords();
+}
+
 // TraceActivity API.
 void ActivityProfilerProxy::pushCorrelationId(uint64_t id) {
   controller_->pushCorrelationId(id);

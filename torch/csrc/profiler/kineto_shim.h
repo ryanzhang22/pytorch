@@ -23,6 +23,7 @@ namespace libkineto {
 class GenericTraceActivity;
 struct CpuTraceBuffer;
 class ActivityTraceInterface;
+struct TraceRecords;
 } // namespace libkineto
 #endif
 
@@ -124,6 +125,9 @@ TORCH_API void prepareTrace(
 void toggleCollectionDynamic(const bool enable);
 void startTrace();
 ActivityTraceWrapper stopTrace();
+#ifdef USE_KINETO
+TORCH_API libkineto::TraceRecords takeRecords();
+#endif
 void pushCorrelationId(uint64_t correlation_id);
 void pushUserCorrelationId(uint64_t correlation_id);
 void popCorrelationId();

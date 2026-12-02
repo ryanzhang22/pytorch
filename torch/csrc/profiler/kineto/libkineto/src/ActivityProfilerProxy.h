@@ -61,6 +61,7 @@ class ActivityProfilerProxy : public ActivityProfilerInterface {
 
   void startTrace() override;
   std::unique_ptr<ActivityTraceInterface> stopTrace() override;
+  TraceRecords takeRecords() override;
 
   // TraceActivity API.
   void pushCorrelationId(uint64_t id) override;

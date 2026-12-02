@@ -250,6 +250,10 @@ std::unique_ptr<ActivityTraceInterface> ActivityProfilerController::
   return syncHandler_->stopTrace();
 }
 
+TraceRecords ActivityProfilerController::takeRecords() {
+  return syncHandler_->takeRecords();
+}
+
 } // namespace KINETO_NAMESPACE
 
 namespace libkineto {

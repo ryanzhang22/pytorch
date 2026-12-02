@@ -11,6 +11,7 @@
 #include <atomic>
 #include <memory>
 
+#include "ActivityRecordBatch.h"
 #include "ActivityTraceInterface.h"
 #include "GenericActivityProfiler.h"
 
@@ -33,6 +34,7 @@ class SyncActivityProfilerHandler {
   void toggleCollectionDynamic(const bool enable);
   void startTrace();
   std::unique_ptr<ActivityTraceInterface> stopTrace();
+  TraceRecords takeRecords();
   void cancel();
 
   [[nodiscard]] bool isSyncActive() const {
@@ -42,5 +44,6 @@ class SyncActivityProfilerHandler {
  private:
   GenericActivityProfiler& profiler_;
   std::atomic<bool> active_{false};
+  TraceRecords records_;
 };
 } // namespace KINETO_NAMESPACE

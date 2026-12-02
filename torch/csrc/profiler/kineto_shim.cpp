@@ -474,6 +474,15 @@ ActivityTraceWrapper stopTrace() {
   };
 }
 
+#ifdef USE_KINETO
+libkineto::TraceRecords takeRecords() {
+  if (!libkineto::api().isProfilerInitialized()) {
+    return {};
+  }
+  return libkineto::api().activityProfiler().takeRecords();
+}
+#endif // USE_KINETO
+
 void pushCorrelationId(uint64_t correlation_id) {
 #ifdef USE_KINETO
   libkineto::api().activityProfiler().pushCorrelationId(correlation_id);

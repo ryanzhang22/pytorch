@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -19,6 +20,7 @@
 
 #ifdef USE_KINETO
 #include <MetadataFieldCatalog.h>
+#include <RecordBatchBuilder.h>
 #include <libkineto.h>
 #endif // USE_KINETO
 
@@ -86,6 +88,8 @@ std::optional<libkineto::TypedValue> toTypedMetadataValue(
   return libkineto::TypedValue{std::move(strings)};
 }
 
+// Where metadata goes: the libkineto activity backing a Result, or a visitor
+// that receives it directly.
 struct MetadataBase {
   /* implicit */ MetadataBase(const std::shared_ptr<Result>& result)
       : kinetoActivity_{result->kineto_activity_} {
@@ -104,31 +108,41 @@ struct MetadataBase {
     }
   }
 
+  explicit MetadataBase(libkineto::ITypedMetadataVisitor& visitor)
+      : visitor_{&visitor} {}
+
   // Typed metadata: the value keeps its declared type all the way into
   // libkineto instead of being pre-stringified. Empty string values are
   // dropped to preserve the existing metadata behavior.
   template <typename T>
   void addMetadata(const libkineto::MetadataField<T>& field, const T& value) {
-    if (!kinetoActivity_) {
-      return;
-    }
     if constexpr (std::is_same_v<T, std::string>) {
       if (value.empty()) {
         return;
       }
     }
-    mutableActivity()->addMetadata(field, value);
+    if (visitor_) {
+      visitor_->visit(field, value);
+    } else if (kinetoActivity_) {
+      mutableActivity()->addMetadata(field, value);
+    }
   }
 
   void addMetadata(const std::string& key, libkineto::TypedValue value) {
-    if (!kinetoActivity_) {
-      return;
-    }
     const std::string* stringValue = std::get_if<std::string>(&value);
     if (stringValue && stringValue->empty()) {
       return;
     }
-    mutableActivity()->addTypedMetadata(key, std::move(value));
+    if (visitor_) {
+      std::visit(
+          [&](const auto& v) {
+            visitor_->visit(
+                libkineto::MetadataField<std::decay_t<decltype(v)>>{key}, v);
+          },
+          value);
+    } else if (kinetoActivity_) {
+      mutableActivity()->addTypedMetadata(key, std::move(value));
+    }
   }
 
   template <typename T>
@@ -164,14 +178,16 @@ struct MetadataBase {
   }
 
   const torch::profiler::impl::kineto::activity_t* kinetoActivity_{nullptr};
+  libkineto::ITypedMetadataVisitor* visitor_{nullptr};
 };
 
 struct AddTensorboardFields : public MetadataBase {
   AddTensorboardFields(
+      MetadataBase sink,
       const std::shared_ptr<Result>& result,
       c10::ArrayRef<std::string> module_hierarchy,
       c10::ArrayRef<std::string> stack)
-      : MetadataBase(result) {
+      : MetadataBase(sink) {
     result->visit(*this);
     addMetadata(
         fields::kModuleHierarchy, joinStacks(module_hierarchy.vec(), "."));
@@ -212,9 +228,10 @@ struct AddTensorboardFields : public MetadataBase {
 
 struct AddGenericMetadata : public MetadataBase {
   AddGenericMetadata(
+      MetadataBase sink,
       std::shared_ptr<Result>& result,
       const torch::profiler::impl::ProfilerConfig* config)
-      : MetadataBase(result), config_(config) {
+      : MetadataBase(sink), config_(config) {
     result->visit(*this);
     if (config->experimental_config.verbose) {
       result->visit_if_base<PyExtraFieldsBase>(
@@ -353,19 +370,200 @@ struct AddGenericMetadata : public MetadataBase {
   const torch::profiler::impl::ProfilerConfig* config_;
 };
 
+// The metadata trace_only mode attaches: AddGenericMetadata plus the subset of
+// AddTensorboardFields that doesn't require KinetoEvent or the parent chain
+// (no python_stack_, no Python parent id).
+void addTraceOnlyMetadata(
+    MetadataBase sink,
+    std::shared_ptr<Result>& e,
+    const torch::profiler::impl::ProfilerConfig& config) {
+  AddGenericMetadata{sink, e, &config};
+  e->visit(
+      c10::overloaded(
+          [&](const ExtraFields<EventType::TorchOp>& i) {
+            sink.addMetadata(
+                fields::kModuleHierarchy, joinStacks(i.jit_modules_, "."));
+            sink.addMetadata(fields::kCallStack, joinStacks(i.jit_stack_, ";"));
+          },
+          [&](const ExtraFields<EventType::Backend>& i) {
+            sink.addMetadata(
+                fields::kModuleHierarchy, joinStacks(i.jit_modules_, "."));
+            sink.addMetadata(fields::kCallStack, joinStacks(i.jit_stack_, ";"));
+          },
+          [](const auto&) {}));
+  e->visit_if_base<PyExtraFieldsBase>([&](const auto& i) {
+    sink.addMetadata(fields::kPythonId, static_cast<uint64_t>(i.id_));
+  });
+  e->visit(
+      c10::overloaded(
+          [&](const ExtraFields<EventType::PyCall>& py_call) {
+            if (py_call.module_.has_value()) {
+              sink.addMetadata(
+                  fields::kPythonModuleId,
+                  static_cast<uint64_t>(py_call.module_->id_));
+            }
+          },
+          [](const auto&) {}));
+}
+
+constexpr libkineto::MetadataField<std::string> kOverloadName{"Overload name"};
+// Kineto's key for client events that never ended.
+constexpr libkineto::MetadataField<bool> kFinished{"finished"};
+
+// A Result as an ITraceActivity, so a RecordBatchBuilder can take it. Its
+// metadata comes from the producers that annotate Kineto's activities.
+class ResultActivity final : public libkineto::ITraceActivity {
+ public:
+  ResultActivity(
+      std::shared_ptr<Result> result,
+      c10::ArrayRef<std::string> module_hierarchy,
+      c10::ArrayRef<std::string> stack,
+      const torch::profiler::impl::ProfilerConfig& config,
+      bool trace_only)
+      : result_(std::move(result)),
+        module_hierarchy_(module_hierarchy),
+        stack_(stack),
+        config_(config),
+        trace_only_(trace_only) {}
+
+  int64_t deviceId() const override {
+    return result_->kineto_info_.device;
+  }
+
+  int64_t resourceId() const override {
+    return result_->kineto_info_.resource;
+  }
+
+  int32_t getThreadId() const override {
+    return static_cast<int32_t>(result_->start_tid_);
+  }
+
+  int64_t timestamp() const override {
+    return result_->start_time_ns_;
+  }
+
+  int64_t duration() const override {
+    return result_->endTimeNS() - result_->start_time_ns_;
+  }
+
+  int64_t correlationId() const override {
+    return static_cast<int64_t>(result_->correlationID());
+  }
+
+  int flowType() const override {
+    return 0;
+  }
+
+  int64_t flowId() const override {
+    return 0;
+  }
+
+  bool flowStart() const override {
+    return false;
+  }
+
+  libkineto::ActivityType type() const override {
+    return result_->kinetoType();
+  }
+
+  const std::string name() const override {
+    return result_->name();
+  }
+
+  const libkineto::ITraceActivity* linkedActivity() const override {
+    return nullptr;
+  }
+
+  const libkineto::TraceSpan* traceSpan() const override {
+    return nullptr;
+  }
+
+  void log(libkineto::ActivityLogger& logger) const override {
+    logger.handleActivity(*this);
+  }
+
+  const std::string metadataJson() const override {
+    return "";
+  }
+
+  void visitTypedMetadata(
+      libkineto::ITypedMetadataVisitor& visitor) const override {
+    MetadataBase sink{visitor};
+    sink.addMetadata(kOverloadName, result_->overload_name());
+    if (neverEnded()) {
+      sink.addMetadata(kFinished, false);
+    }
+    auto result = result_;
+    if (trace_only_) {
+      addTraceOnlyMetadata(sink, result, config_);
+    } else {
+      AddTensorboardFields{sink, result, module_hierarchy_, stack_};
+      AddGenericMetadata{sink, result, &config_};
+    }
+  }
+
+ private:
+  // Whether the event never got an end. Tree building closes an op when an
+  // enclosing op ends and borrows that end time, so finished_ misses those.
+  bool neverEnded() const {
+    return !result_->finished_ ||
+        result_->visit(
+            c10::overloaded(
+                [](const ExtraFields<EventType::TorchOp>& op) {
+                  return op.end_time_ns_ ==
+                      std::numeric_limits<c10::time_t>::min();
+                },
+                [](const auto&) { return false; }));
+  }
+
+  std::shared_ptr<Result> result_;
+  c10::ArrayRef<std::string> module_hierarchy_;
+  c10::ArrayRef<std::string> stack_;
+  const torch::profiler::impl::ProfilerConfig& config_;
+  bool trace_only_;
+};
+
+bool isKinetoEvent(const Result& result) {
+  return std::holds_alternative<ExtraFields<EventType::Kineto>>(
+      result.extra_fields_);
+}
+
 } // namespace
 
 void addTensorboardFields(
     const std::shared_ptr<Result>& result,
     c10::ArrayRef<std::string> module_hierarchy,
     c10::ArrayRef<std::string> stack) {
-  AddTensorboardFields{result, module_hierarchy, stack};
+  AddTensorboardFields{MetadataBase{result}, result, module_hierarchy, stack};
 }
 
 void addGenericMetadata(
     std::shared_ptr<Result>& result,
     const torch::profiler::impl::ProfilerConfig* config) {
-  AddGenericMetadata{result, config};
+  AddGenericMetadata{MetadataBase{result}, result, config};
+}
+
+void addCpuRecord(
+    libkineto::RecordBatchBuilder& builder,
+    const std::shared_ptr<Result>& result,
+    c10::ArrayRef<std::string> module_hierarchy,
+    c10::ArrayRef<std::string> stack,
+    const torch::profiler::impl::ProfilerConfig& config) {
+  if (!isKinetoEvent(*result)) {
+    builder.handleActivity(
+        ResultActivity{
+            result, module_hierarchy, stack, config, /*trace_only=*/false});
+  }
+}
+
+void addTraceOnlyCpuRecord(
+    libkineto::RecordBatchBuilder& builder,
+    const std::shared_ptr<Result>& result,
+    const torch::profiler::impl::ProfilerConfig& config) {
+  if (!isKinetoEvent(*result)) {
+    builder.handleActivity(
+        ResultActivity{result, {}, {}, config, /*trace_only=*/true});
+  }
 }
 
 #else // USE_KINETO
@@ -388,47 +586,19 @@ void addTraceMetadata(
   for (auto& e : events) {
     // Unfinished events automatically have end time set to trace end time
     if (!e->finished_) {
-      e->visit(c10::overloaded(
-          [trace_end_ns](ExtraFields<EventType::TorchOp>& i) {
-            i.end_time_ns_ = trace_end_ns;
-          },
-          [](auto&) {}));
+      e->visit(
+          c10::overloaded(
+              [trace_end_ns](ExtraFields<EventType::TorchOp>& i) {
+                i.end_time_ns_ = trace_end_ns;
+              },
+              [](auto&) {}));
     }
 
     if (!e->kineto_activity_) {
       continue;
     }
 #ifdef USE_KINETO
-    AddGenericMetadata add_generic(e, &config);
-
-    // Subset of AddTensorboardFields that doesn't require KinetoEvent or
-    // parent chain (no python_stack_, no Python parent id).
-    MetadataBase tb(e);
-    e->visit(c10::overloaded(
-        [&](const ExtraFields<EventType::TorchOp>& i) {
-          tb.addMetadata(
-              fields::kModuleHierarchy, joinStacks(i.jit_modules_, "."));
-          tb.addMetadata(fields::kCallStack, joinStacks(i.jit_stack_, ";"));
-        },
-        [&](const ExtraFields<EventType::Backend>& i) {
-          tb.addMetadata(
-              fields::kModuleHierarchy, joinStacks(i.jit_modules_, "."));
-          tb.addMetadata(fields::kCallStack, joinStacks(i.jit_stack_, ";"));
-        },
-        [](const auto&) {}));
-    e->visit_if_base<PyExtraFieldsBase>([&](const auto& i) {
-      tb.addMetadata(fields::kPythonId, static_cast<uint64_t>(i.id_));
-    });
-    e->visit(c10::overloaded(
-        [&](const ExtraFields<EventType::PyCall>& py_call) {
-          if (py_call.module_.has_value()) {
-            tb.addMetadata(
-                fields::kPythonModuleId,
-                static_cast<uint64_t>(py_call.module_->id_));
-          }
-        },
-        [](const auto&) {}));
-
+    addTraceOnlyMetadata(MetadataBase{e}, e, config);
     e->kineto_activity_ = nullptr;
 #endif // USE_KINETO
   }

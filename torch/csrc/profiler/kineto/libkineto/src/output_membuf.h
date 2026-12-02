@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -88,6 +89,20 @@ class MemoryTraceLogger : public ActivityLogger {
 
   const std::vector<const ITraceActivity*>* traceActivities() {
     return &activities_;
+  }
+
+  // The CPU events the client transferred in. Found by buffer rather than by
+  // type, because device backends also emit CPU activity types.
+  std::unordered_set<const ITraceActivity*> clientActivities() const {
+    std::unordered_set<const ITraceActivity*> result;
+    if (buffers_) {
+      for (const auto& buffer : buffers_->cpu) {
+        for (const auto& activity : buffer->activities) {
+          result.insert(activity.get());
+        }
+      }
+    }
+    return result;
   }
 
   void log(ActivityLogger& logger) {

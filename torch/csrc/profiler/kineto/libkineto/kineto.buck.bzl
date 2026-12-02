@@ -15,6 +15,7 @@ def define_kineto():
         srcs = [
             "src/ActivityProfilerController.cpp",
             "src/ActivityProfilerProxy.cpp",
+            "src/ActivityRecordBatch.cpp",
             "src/CuptiActivityApi.cpp",
             "src/CuptiActivityProfiler.cpp",
             "src/Demangle.cpp",

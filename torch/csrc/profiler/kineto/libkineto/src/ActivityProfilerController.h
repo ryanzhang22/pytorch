@@ -73,6 +73,8 @@ class ActivityProfilerController : public ConfigLoader::ConfigHandler {
   void syncStartTrace();
   std::unique_ptr<ActivityTraceInterface> syncStopTrace();
 
+  TraceRecords takeRecords();
+
   bool isActive();
   bool isStopped() const;
 

@@ -9,12 +9,14 @@
 #include "SyncActivityProfilerHandler.h"
 
 #include <chrono>
+#include <utility>
 
 #include "ActivityProfilerController.h"
 #include "ActivityTrace.h"
 #include "Config.h"
 #include "GenericActivityProfiler.h"
 #include "Logger.h"
+#include "RecordBatchBuilder.h"
 #include "libkineto.h"
 #include "output_membuf.h"
 
@@ -30,6 +32,7 @@ void SyncActivityProfilerHandler::prepareTrace(const Config& config) {
   auto now = std::chrono::system_clock::now();
   active_ = true;
 
+  records_ = {};
   LOGGER_OBSERVER_RESET();
   profiler_.configure(config, now);
 }
@@ -47,6 +50,9 @@ std::unique_ptr<ActivityTraceInterface> SyncActivityProfilerHandler::
   UST_LOGGER_MARK_COMPLETED(kCollectionStage);
   auto logger = std::make_unique<MemoryTraceLogger>(profiler_.config());
   profiler_.processTrace(*logger);
+  RecordBatchBuilder builder{logger->clientActivities()};
+  logger->log(builder);
+  records_ = std::move(builder).finish();
   // Will follow up with another patch for logging URLs when ActivityTrace
   // is moved.
 
@@ -54,6 +60,10 @@ std::unique_ptr<ActivityTraceInterface> SyncActivityProfilerHandler::
   active_ = false;
   return std::make_unique<ActivityTrace>(
       std::move(logger), ActivityProfilerController::loggerFactory());
+}
+
+TraceRecords SyncActivityProfilerHandler::takeRecords() {
+  return std::exchange(records_, {});
 }
 
 void SyncActivityProfilerHandler::cancel() {
